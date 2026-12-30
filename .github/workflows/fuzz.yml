@@ -1,0 +1,63 @@
+name: exact-fuzz
+on: {push: {branches: ['ci/**']}}
+permissions: {contents: read}
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: x64, os: ubuntu-24.04, opt: "DYNAMIC_ARCH=1 DYNAMIC_LIST='HASWELL ZEN SKYLAKEX COOPERLAKE SAPPHIRERAPIDS'"}
+          - {id: arm, os: ubuntu-24.04-arm, opt: "DYNAMIC_ARCH=1 TARGET=ARMV8"}
+          - {id: mac, os: macos-15, opt: "DYNAMIC_ARCH=1 TARGET=ARMV8"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with: {repository: OpenMathLib/OpenBLAS, ref: develop, path: ob}
+      - run: |
+          cd ob; git log -1 --format=%H
+          if [ $(uname) = Darwin ]; then export FC=$(ls /opt/homebrew/bin/gfortran-* | tail -1); N=$(sysctl -n hw.ncpu); else sudo apt-get install -y gfortran >/dev/null; N=$(nproc); fi
+          make -j$N ${{ matrix.opt }} NUM_THREADS=16 NO_LAPACKE=1 libs netlib shared > ../log 2>&1 || { tail -40 ../log; exit 1; }
+          mkdir ../o; cp -L libopenblas.so ../o/ 2>/dev/null || cp -L libopenblas.dylib ../o/
+      - uses: actions/upload-artifact@v4
+        with: {name: "lib-${{ matrix.id }}", path: o}
+  fuzz:
+    needs: build
+    if: always()
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: x64, os: ubuntu-24.04, n: 1}
+          - {id: x64, os: ubuntu-24.04, n: 2}
+          - {id: x64, os: ubuntu-24.04, n: 3}
+          - {id: x64, os: ubuntu-24.04, n: 4}
+          - {id: x64, os: ubuntu-24.04, n: 5}
+          - {id: x64, os: ubuntu-24.04, n: 6}
+          - {id: arm, os: ubuntu-24.04-arm, n: 1, cores: "ARMV8,NEOVERSEN1,NEOVERSEN2,ARMV8SVE"}
+          - {id: arm, os: ubuntu-24.04-arm, n: 2, cores: "NEOVERSEV1,THUNDERX2T99,CORTEXA57,CORTEXA53"}
+          - {id: arm, os: ubuntu-24.04-arm, n: 3, cores: "NEOVERSEV1,ARMV8SVE", q: 256}
+          - {id: arm, os: ubuntu-24.04-arm, n: 4, cores: "A64FX,ARMV8SVE", q: 512}
+          - {id: mac, os: macos-15, n: 1, cores: "NEOVERSEN1,ARMV8"}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: {name: "lib-${{ matrix.id }}", path: o}
+      - uses: actions/setup-python@v5
+        with: {python-version: '3.12'}
+      - run: |
+          pip install -q numpy; export SHOW=9000
+          LIB=$(ls $PWD/o/*); S=$(( ${{ matrix.n }} * 1000 + ${{ github.run_number }} * 100000 ))
+          if [ -n "${{ matrix.q }}" ]; then
+            sudo apt-get install -y qemu-user >/dev/null
+            printf '#!/bin/sh\nexec qemu-aarch64 -cpu max,sve-default-vector-length=%d,sme=off %s "$@"\n' $(( ${{ matrix.q || 0 }} / 8 )) $(which python) > pyq; chmod +x pyq; export FUZZPY=$PWD/pyq
+          fi
+          C="${{ matrix.cores }}"
+          if [ -z "$C" ]; then grep -m1 'model name' /proc/cpuinfo; if grep -q avx512f /proc/cpuinfo; then C=SKYLAKEX,COOPERLAKE,ZEN; grep -q amx_tile /proc/cpuinfo && C=$C,SAPPHIRERAPIDS; else C=HASWELL,ZEN; fi; fi
+          python drive.py $LIB ${{ matrix.q && 900 || 420 }} $S $C | tee res.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with: {name: "res-${{ matrix.id }}-${{ matrix.n }}", path: "res.txt\nout"}
